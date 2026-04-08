@@ -1,36 +1,37 @@
 import { useState, useEffect, useRef, useCallback } from "react";
+import { storage, db } from "./firebase.js";
+import { ref, uploadBytes, getDownloadURL, deleteObject } from "firebase/storage";
+import {
+  collection, addDoc, deleteDoc, doc, onSnapshot, query, orderBy, getDocs, writeBatch,
+} from "firebase/firestore";
 
 const ADMIN_PASSWORD = "wedding2026";
-const STORAGE_KEY = "auva-kevin-wedding-photos";
 
 function App() {
-  // Admin mode activated by adding ?admin to the URL
   const isAdminRoute = window.location.search.includes("admin");
-  
+
   const [photos, setPhotos] = useState([]);
   const [adminAuthed, setAdminAuthed] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [dragOver, setDragOver] = useState(false);
   const [lightbox, setLightbox] = useState(null);
   const [toast, setToast] = useState(null);
-  const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadProgress, setUploadProgress] = useState({ done: 0, total: 0 });
+  const [loading, setLoading] = useState(true);
   const fileInputRef = useRef(null);
 
-  // Load photos from localStorage
+  // Real-time listener — all guests see new photos instantly
   useEffect(() => {
-    try {
-      const stored = localStorage.getItem(STORAGE_KEY);
-      if (stored) setPhotos(JSON.parse(stored));
-    } catch (e) { /* first load */ }
+    const q = query(collection(db, "photos"), orderBy("uploadedAt", "desc"));
+    const unsub = onSnapshot(q, (snap) => {
+      const data = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      setPhotos(data);
+      setLoading(false);
+    }, (err) => {
+      console.error("Firestore error:", err);
+      setLoading(false);
+    });
+    return unsub;
   }, []);
-
-  // Save photos
-  const savePhotos = (updated) => {
-    setPhotos(updated);
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
-    } catch (e) { console.error("Storage full:", e); }
-  };
 
   const showToast = (msg, type = "success") => {
     setToast({ msg, type });
@@ -40,92 +41,92 @@ function App() {
   const handleFiles = useCallback(async (files) => {
     if (!files?.length) return;
     setUploading(true);
-    setUploadProgress(0);
-    const newPhotos = [];
     const total = files.length;
-    
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
+    let done = 0;
+    setUploadProgress({ done: 0, total });
+
+    for (const file of files) {
       if (!file.type.startsWith("image/")) continue;
-      const dataUrl = await new Promise((res) => {
-        const reader = new FileReader();
-        reader.onload = (e) => res(e.target.result);
-        reader.readAsDataURL(file);
-      });
+      try {
+        // Upload original to Firebase Storage
+        const filename = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${file.name}`;
+        const storageRef = ref(storage, `wedding-photos/${filename}`);
+        await uploadBytes(storageRef, file);
+        const url = await getDownloadURL(storageRef);
 
-      // Resize for storage efficiency
-      const thumb = await new Promise((res) => {
-        const img = new Image();
-        img.onload = () => {
-          const canvas = document.createElement("canvas");
-          const MAX = 800;
-          let w = img.width, h = img.height;
-          if (w > MAX || h > MAX) {
-            if (w > h) { h = (h / w) * MAX; w = MAX; }
-            else { w = (w / h) * MAX; h = MAX; }
-          }
-          canvas.width = w;
-          canvas.height = h;
-          canvas.getContext("2d").drawImage(img, 0, 0, w, h);
-          res(canvas.toDataURL("image/jpeg", 0.8));
-        };
-        img.src = dataUrl;
-      });
+        // Save metadata to Firestore
+        await addDoc(collection(db, "photos"), {
+          url,
+          storagePath: `wedding-photos/${filename}`,
+          name: file.name,
+          uploadedAt: new Date().toISOString(),
+        });
 
-      newPhotos.push({
-        id: Date.now() + "-" + Math.random().toString(36).slice(2, 8),
-        data: thumb,
-        name: file.name,
-        uploadedAt: new Date().toISOString(),
-      });
-      setUploadProgress(Math.round(((i + 1) / total) * 100));
+        done++;
+        setUploadProgress({ done, total });
+      } catch (err) {
+        console.error("Upload error:", err);
+      }
     }
-    
-    const updated = [...newPhotos, ...photos];
-    savePhotos(updated);
+
     setUploading(false);
-    setUploadProgress(0);
-    showToast(`${newPhotos.length} photo${newPhotos.length > 1 ? "s" : ""} uploaded!`);
-  }, [photos]);
+    setUploadProgress({ done: 0, total: 0 });
+    showToast(`${done} photo${done > 1 ? "s" : ""} uploaded!`);
+  }, []);
 
   const handleDrop = (e) => {
     e.preventDefault();
-    setDragOver(false);
     handleFiles(e.dataTransfer.files);
   };
 
-  const deletePhoto = (id) => {
-    const updated = photos.filter((p) => p.id !== id);
-    savePhotos(updated);
-    showToast("Photo deleted", "danger");
-    if (lightbox === id) setLightbox(null);
-  };
-
-  const clearAll = () => {
-    if (confirm("Delete ALL photos? This cannot be undone.")) {
-      savePhotos([]);
-      showToast("All photos cleared", "danger");
+  const deletePhoto = async (photo) => {
+    try {
+      // Delete from Storage
+      const storageRef = ref(storage, photo.storagePath);
+      await deleteObject(storageRef);
+      // Delete from Firestore
+      await deleteDoc(doc(db, "photos", photo.id));
+      showToast("Photo deleted", "danger");
+      if (lightbox === photo.id) setLightbox(null);
+    } catch (err) {
+      console.error("Delete error:", err);
+      showToast("Delete failed", "danger");
     }
   };
 
-  // Show admin login if on admin route
+  const clearAll = async () => {
+    if (!confirm("Delete ALL photos? This cannot be undone.")) return;
+    try {
+      const snap = await getDocs(collection(db, "photos"));
+      // Delete all storage files
+      for (const d of snap.docs) {
+        try {
+          await deleteObject(ref(storage, d.data().storagePath));
+        } catch (e) { /* file may already be gone */ }
+      }
+      // Batch delete all Firestore docs
+      const batch = writeBatch(db);
+      snap.docs.forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+      showToast("All photos cleared", "danger");
+    } catch (err) {
+      console.error("Clear error:", err);
+      showToast("Clear failed", "danger");
+    }
+  };
+
+  // Admin login screen
   if (isAdminRoute && !adminAuthed) {
     return (
       <div style={appStyle}>
-        <div style={{ textAlign: "center", marginTop: 12, marginBottom: 24 }}>
-          <p style={{ fontSize: 13, color: accent, letterSpacing: "0.2em", textTransform: "uppercase", marginBottom: 4 }}>
-            Auva & Kevin
-          </p>
-          <h1 style={{ ...headingStyle, fontSize: "clamp(1.8rem, 5.5vw, 3rem)", margin: "0 0 6px", color: textColor }}>
-            Our Wedding Album
-          </h1>
-          <div style={{ width: 60, height: 1.5, background: accent, margin: "0 auto" }} />
-        </div>
+        <Header count={photos.length} />
         <AdminLogin onAuth={() => setAdminAuthed(true)} />
         <style>{globalCSS}</style>
       </div>
     );
   }
+
+  const currentPhoto = photos.find((p) => p.id === lightbox);
 
   return (
     <div style={appStyle}>
@@ -143,22 +144,22 @@ function App() {
       )}
 
       {/* Lightbox */}
-      {lightbox && (
+      {lightbox && currentPhoto && (
         <div onClick={() => setLightbox(null)} style={{
           position: "fixed", inset: 0, background: "rgba(0,0,0,0.92)", zIndex: 9000,
           display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer",
-          padding: "20px",
+          padding: 20,
         }}>
           <button onClick={() => setLightbox(null)} style={{
-            position: "absolute", top: 16, right: 16, width: 40, height: 40,
+            position: "absolute", top: 16, right: 16, width: 44, height: 44,
             borderRadius: "50%", border: "none", background: "rgba(255,255,255,0.15)",
-            color: "#fff", cursor: "pointer", fontSize: 22, zIndex: 1,
+            color: "#fff", cursor: "pointer", fontSize: 24, zIndex: 1,
             display: "flex", alignItems: "center", justifyContent: "center",
           }}>×</button>
-          <img src={photos.find(p => p.id === lightbox)?.data} alt=""
+          <img src={currentPhoto.url} alt=""
             style={{ maxWidth: "100%", maxHeight: "85vh", borderRadius: 4, objectFit: "contain" }} />
           {isAdminRoute && adminAuthed && (
-            <button onClick={(e) => { e.stopPropagation(); deletePhoto(lightbox); }}
+            <button onClick={(e) => { e.stopPropagation(); deletePhoto(currentPhoto); }}
               style={{
                 position: "absolute", bottom: 40, background: danger, color: "#fff",
                 border: "none", padding: "14px 36px", borderRadius: 40, cursor: "pointer", fontSize: 14,
@@ -171,73 +172,51 @@ function App() {
       )}
 
       <div style={{ maxWidth: 500, margin: "0 auto", padding: "12px 12px 40px" }}>
-
-        {/* Header */}
-        <div style={{ textAlign: "center", marginBottom: 24, marginTop: 8 }}>
-          <p style={{ fontSize: 13, color: accent, letterSpacing: "0.2em", textTransform: "uppercase", marginBottom: 4 }}>
-            Auva & Kevin
-          </p>
-          <h1 style={{ ...headingStyle, fontSize: "clamp(1.8rem, 5.5vw, 3rem)", margin: "0 0 6px", color: textColor }}>
-            Our Wedding Album
-          </h1>
-          <div style={{ width: 60, height: 1.5, background: accent, margin: "0 auto 8px" }} />
-          <p style={{ color: textLight, fontSize: 14 }}>
-            {photos.length} photo{photos.length !== 1 ? "s" : ""} shared
-          </p>
-        </div>
+        <Header count={photos.length} />
 
         {/* Admin toolbar */}
         {isAdminRoute && adminAuthed && (
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20, flexWrap: "wrap", gap: 10 }}>
             <p style={{ fontSize: 13, color: accent, fontWeight: 500, margin: 0 }}>Admin Mode</p>
             <div style={{ display: "flex", gap: 8 }}>
-              <button onClick={clearAll} style={{
-                padding: "8px 20px", background: "transparent", border: `1.5px solid ${danger}`,
-                color: danger, borderRadius: 40, cursor: "pointer", fontSize: 12, fontFamily: "'Questrial', sans-serif",
-              }}>
-                Delete All
-              </button>
-              <button onClick={() => setAdminAuthed(false)} style={{
-                padding: "8px 20px", background: "transparent", border: `1.5px solid ${borderColor}`,
-                color: textLight, borderRadius: 40, cursor: "pointer", fontSize: 12, fontFamily: "'Questrial', sans-serif",
-              }}>
-                Log Out
-              </button>
+              <button onClick={clearAll} style={pillBtn(danger)}>Delete All</button>
+              <button onClick={() => setAdminAuthed(false)} style={pillBtn(textLight)}>Log Out</button>
             </div>
           </div>
         )}
 
         {/* Upload Zone */}
         <div
-          onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-          onDragLeave={() => setDragOver(false)}
+          onDragOver={(e) => { e.preventDefault(); }}
           onDrop={handleDrop}
           onClick={() => fileInputRef.current?.click()}
           style={{
-            border: `2px dashed ${dragOver ? accent : borderColor}`,
+            border: `2px dashed ${borderColor}`,
             borderRadius: 16, padding: "36px 20px", textAlign: "center",
             cursor: "pointer", transition: "all 0.3s ease", marginBottom: 24,
-            background: dragOver ? "rgba(201,168,124,0.06)" : "transparent",
             WebkitTapHighlightColor: "transparent",
           }}
         >
           <input ref={fileInputRef} type="file" multiple accept="image/*"
             style={{ display: "none" }}
-            onChange={(e) => handleFiles(e.target.files)} />
-          
+            onChange={(e) => { handleFiles(e.target.files); e.target.value = ""; }} />
+
           {uploading ? (
             <div>
               <div style={{ width: 200, height: 4, background: borderColor, borderRadius: 4, margin: "0 auto 16px", overflow: "hidden" }}>
-                <div style={{ width: `${uploadProgress}%`, height: "100%", background: accent, borderRadius: 4, transition: "width 0.3s" }} />
+                <div style={{
+                  width: `${uploadProgress.total ? (uploadProgress.done / uploadProgress.total) * 100 : 0}%`,
+                  height: "100%", background: accent, borderRadius: 4, transition: "width 0.3s",
+                }} />
               </div>
-              <p style={{ color: textLight, fontSize: 14 }}>Uploading... {uploadProgress}%</p>
+              <p style={{ color: textLight, fontSize: 14 }}>
+                Uploading {uploadProgress.done} of {uploadProgress.total}...
+              </p>
             </div>
           ) : (
             <>
               <div style={{ fontSize: 36, marginBottom: 8, opacity: 0.3 }}>📷</div>
-              <p style={{ ...headingStyle, fontSize: 20, margin: "0 0 6px" }}>
-                Add Your Photos
-              </p>
+              <p style={{ ...headingStyle, fontSize: 20, margin: "0 0 6px" }}>Add Your Photos</p>
               <p style={{ color: textLight, fontSize: 12, marginBottom: 14 }}>
                 Tap below to select from your camera roll
               </p>
@@ -253,28 +232,27 @@ function App() {
         </div>
 
         {/* Gallery */}
-        {photos.length > 0 ? (
-          <div style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(3, 1fr)",
-            gap: 4,
-          }}>
+        {loading ? (
+          <div style={{ textAlign: "center", padding: "60px 20px", color: textLight }}>
+            <p style={{ fontSize: 14 }}>Loading photos...</p>
+          </div>
+        ) : photos.length > 0 ? (
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 4 }}>
             {photos.map((photo, i) => (
-              <div key={photo.id} style={{ position: "relative", aspectRatio: "1", borderRadius: 6, overflow: "hidden" }}>
-                <img src={photo.data} alt={photo.name} onClick={() => setLightbox(photo.id)}
+              <div key={photo.id} style={{ position: "relative", aspectRatio: "1", borderRadius: 6, overflow: "hidden", background: "#eee" }}>
+                <img src={photo.url} alt={photo.name || ""} onClick={() => setLightbox(photo.id)}
+                  loading="lazy"
                   style={{
                     width: "100%", height: "100%", objectFit: "cover", cursor: "zoom-in", display: "block",
-                    animation: `fadeIn 0.4s ease ${Math.min(i * 0.05, 0.5)}s both`,
+                    animation: `fadeIn 0.4s ease ${Math.min(i * 0.04, 0.4)}s both`,
                   }} />
                 {isAdminRoute && adminAuthed && (
-                  <button onClick={() => deletePhoto(photo.id)} style={{
+                  <button onClick={() => deletePhoto(photo)} style={{
                     position: "absolute", top: 6, right: 6, width: 28, height: 28,
                     borderRadius: "50%", border: "none", background: "rgba(196,91,91,0.9)",
                     color: "#fff", cursor: "pointer", fontSize: 15, display: "flex",
                     alignItems: "center", justifyContent: "center", lineHeight: 1,
-                  }}>
-                    ×
-                  </button>
+                  }}>×</button>
                 )}
               </div>
             ))}
@@ -288,6 +266,23 @@ function App() {
       </div>
 
       <style>{globalCSS}</style>
+    </div>
+  );
+}
+
+function Header({ count }) {
+  return (
+    <div style={{ textAlign: "center", marginBottom: 24, marginTop: 8 }}>
+      <p style={{ fontSize: 13, color: accent, letterSpacing: "0.2em", textTransform: "uppercase", marginBottom: 4 }}>
+        Auva & Kevin
+      </p>
+      <h1 style={{ ...headingStyle, fontSize: "clamp(1.8rem, 5.5vw, 3rem)", margin: "0 0 6px", color: textColor }}>
+        Our Wedding Album
+      </h1>
+      <div style={{ width: 60, height: 1.5, background: accent, margin: "0 auto 8px" }} />
+      <p style={{ color: textLight, fontSize: 14 }}>
+        {count} photo{count !== 1 ? "s" : ""} shared
+      </p>
     </div>
   );
 }
@@ -310,7 +305,7 @@ function AdminLogin({ onAuth }) {
       <div style={{ fontSize: 48, marginBottom: 16, opacity: 0.2 }}>🔒</div>
       <h2 style={{ ...headingStyle, fontSize: 24, marginBottom: 8 }}>Admin Access</h2>
       <p style={{ color: textLight, fontSize: 13, marginBottom: 24 }}>
-        Enter your admin password to manage photos
+        Enter your password to manage photos
       </p>
       <div style={{ display: "flex", gap: 8 }}>
         <input
@@ -332,18 +327,13 @@ function AdminLogin({ onAuth }) {
           Enter
         </button>
       </div>
-      {error && (
-        <p style={{ color: danger, fontSize: 12, marginTop: 10 }}>
-          Incorrect password. Try again.
-        </p>
-      )}
+      {error && <p style={{ color: danger, fontSize: 12, marginTop: 10 }}>Incorrect password. Try again.</p>}
     </div>
   );
 }
 
 // Theme
 const accent = "#c9a87c";
-const accentDark = "#a8845a";
 const textColor = "#2c2c2c";
 const textLight = "#7a7a7a";
 const borderColor = "#e8e4df";
@@ -363,16 +353,15 @@ const appStyle = {
   color: textColor,
 };
 
+const pillBtn = (color) => ({
+  padding: "8px 20px", background: "transparent", border: `1.5px solid ${color}`,
+  color, borderRadius: 40, cursor: "pointer", fontSize: 12, fontFamily: "'Questrial', sans-serif",
+});
+
 const globalCSS = `
   @import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Questrial&display=swap');
-  @keyframes fadeIn {
-    from { opacity: 0; transform: scale(0.95); }
-    to { opacity: 1; transform: scale(1); }
-  }
-  @keyframes slideDown {
-    from { opacity: 0; transform: translate(-50%, -20px); }
-    to { opacity: 1; transform: translate(-50%, 0); }
-  }
+  @keyframes fadeIn { from { opacity: 0; transform: scale(0.95); } to { opacity: 1; transform: scale(1); } }
+  @keyframes slideDown { from { opacity: 0; transform: translate(-50%, -20px); } to { opacity: 1; transform: translate(-50%, 0); } }
   * { box-sizing: border-box; }
   body { margin: 0; background: #faf8f5; }
   input { font-size: 16px !important; }
